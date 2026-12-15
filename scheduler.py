@@ -29,6 +29,7 @@ import json
 import logging
 import os
 import sqlite3
+from contextlib import closing
 import subprocess
 import sys
 import time
@@ -363,7 +364,7 @@ def claim_slot(slot: tuple[int, int], now: datetime, db_path: Path | None = None
     """
     path = STATE_DB if db_path is None else db_path
     key = f"{now.date().isoformat()}T{slot[0]:02d}:{slot[1]:02d}Z"
-    with sqlite3.connect(path, timeout=10) as conn:
+    with closing(sqlite3.connect(path, timeout=10)) as conn, conn:
         conn.execute("CREATE TABLE IF NOT EXISTS slots (slot TEXT PRIMARY KEY)")
         return conn.execute("INSERT OR IGNORE INTO slots VALUES (?)", (key,)).rowcount == 1
 
