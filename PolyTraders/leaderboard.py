@@ -1,21 +1,22 @@
 """
 leaderboard.py — Fetch top traders from Polymarket leaderboard.
 
-API: GET https://data-api.polymarket.com/v1/leaderboard
-Parameters:
-  timePeriod  : DAY | WEEK | MONTH | ALL
-  orderBy     : PNL | VOL
-  limit       : 1-50 (max per request)
-  offset      : 0-1000
-  category    : OVERALL | POLITICS | SPORTS | CRYPTO | ...
+API: GET https://data-api.polymarket.com/v2/leaderboard
+One first page only, capped at 50; never send offset or follow cursors.
+Finite-window PnL is marked equity change net of flows (USDC), including
+unrealized marks and combos. ALL is realized-only lifetime PnL.
+Volume is both-sides SHARES, never a dollar amount.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
+import math
 
 import requests
 
-LEADERBOARD_URL = "https://data-api.polymarket.com/v1/leaderboard"
+LEADERBOARD_URL = "https://data-api.polymarket.com/v2/leaderboard"
+log = logging.getLogger("leaderboard")
 
 HEADERS = {
     "User-Agent": "PolyTraders/1.0",
@@ -28,10 +29,12 @@ class Trader:
     rank: int
     proxy_wallet: str
     username: str
-    pnl: float       # profit/loss in USDC
-    vol: float       # trading volume in USDC
+    pnl: float       # USDC; see pnl_basis (finite periods include marked moves)
+    vol: float       # v2 both-sides SHARES, NOT USDC; retained consumer field
     verified: bool
     x_username: str = ""
+    vol_unit: str = "shares"
+    pnl_basis: str = "unspecified"
 
 
 def fetch_top_traders(
@@ -40,60 +43,51 @@ def fetch_top_traders(
     limit: int = 30,
     category: str = "OVERALL",
 ) -> list[Trader]:
-    """
-    Fetch the top `limit` traders from the Polymarket leaderboard.
+    """Read at most 50 ranked rows, preserving competition ranks and API order.
 
-    Parameters
-    ----------
-    time_period : str
-        DAY, WEEK, MONTH, or ALL
-    order_by : str
-        PNL (profit/loss) or VOL (volume)
-    limit : int
-        Number of traders to fetch (max 50 per request).
-        If > 50, multiple requests are made.
-    category : str
-        Market category filter (default OVERALL).
-
-    Returns
-    -------
-    list[Trader]
-        Traders sorted by rank ascending (best first).
+    Legacy call arguments remain DAY/WEEK/MONTH/ALL and PNL/VOL. Results
+    are a bounded sample even when pagination.has_more is true. Network,
+    schema and unavailable economics errors propagate; no v1 fallback.
     """
+    limit = max(0, min(limit, 50))
+    if not limit:
+        return []
+    period = time_period.lower()
+    sort = {"PNL": "PNL", "VOL": "VOLUME", "VOLUME": "VOLUME"}.get(order_by.upper())
+    if period not in {"day", "week", "month", "all"} or sort is None:
+        raise ValueError("Unsupported leaderboard period or order")
+    params = dict(time_period=period, sort_by=sort, limit=limit, category=category.lower())
+    resp = requests.get(LEADERBOARD_URL, params=params, headers=HEADERS, timeout=3,
+                        allow_redirects=False)
+    resp.raise_for_status()
+    page = resp.json()
+    if (not isinstance(page, dict) or not isinstance(page.get("data"), list)
+            or not isinstance(page.get("pagination"), dict)):
+        raise ValueError("Invalid v2 leaderboard data/pagination envelope")
+    basis = "realized_lifetime" if period == "all" else "marked_equity_change_net_of_flows"
+    log.info("v2 leaderboard: period=%s pnl_basis=%s (USDC); volume unit=shares; first page only",
+             period, basis)
     traders: list[Trader] = []
-    per_page = 50
-    offset = 0
-
-    while len(traders) < limit:
-        batch = min(per_page, limit - len(traders))
-        params = {
-            "timePeriod": time_period,
-            "orderBy": order_by,
-            "limit": batch,
-            "offset": offset,
-            "category": category,
-        }
-        resp = requests.get(LEADERBOARD_URL, params=params, headers=HEADERS, timeout=20)
-        resp.raise_for_status()
-        data = resp.json()
-
-        if not data:
-            break
-
-        for item in data:
-            traders.append(Trader(
-                rank=int(item.get("rank") or len(traders) + 1),
-                proxy_wallet=item.get("proxyWallet", ""),
-                username=item.get("userName") or (item.get("proxyWallet", "")[:8] + "..."),
-                pnl=float(item.get("pnl", 0)),
-                vol=float(item.get("vol", 0)),
-                verified=bool(item.get("verifiedBadge", False)),
-                x_username=item.get("xUsername", "") or "",
-            ))
-
-        if len(data) < batch:
-            break  # No more pages
-
-        offset += batch
-
-    return traders[:limit]
+    for item in page["data"][:limit]:
+        try:
+            rank = item["rank"]
+            wallet = item["user_id"]
+            pnl = item["pnl"]
+            volume = item["volume"]
+            if (type(rank) is not int or rank < 1 or not isinstance(wallet, str) or not wallet.strip()
+                    or isinstance(pnl, bool) or isinstance(volume, bool)
+                    or pnl is None or volume is None):
+                raise ValueError("Unavailable rank, wallet, PnL or shares volume")
+            pnl, volume = float(pnl), float(volume)
+            if not math.isfinite(pnl) or not math.isfinite(volume) or volume < 0:
+                raise ValueError("Invalid PnL or shares volume")
+            verified = item["verified"]
+            if type(verified) is not bool:
+                raise ValueError("Invalid verification flag")
+            traders.append(Trader(rank=rank, proxy_wallet=wallet,
+                username=item.get("user_name") or (wallet[:8] + "..."), pnl=pnl,
+                vol=volume, verified=verified, x_username=item.get("x_username") or "",
+                pnl_basis=basis))
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("Invalid v2 leaderboard row; no economic defaults substituted") from exc
+    return traders

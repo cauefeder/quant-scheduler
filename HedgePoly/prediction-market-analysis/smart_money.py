@@ -21,17 +21,21 @@ from __future__ import annotations
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+import math
+from time import monotonic
 
 import httpx
 
-_LEADERBOARD_URL = "https://data-api.polymarket.com/v1/leaderboard"
-_POSITIONS_URL = "https://data-api.polymarket.com/positions"
+_LEADERBOARD_URL = "https://data-api.polymarket.com/v2/leaderboard"
+_POSITIONS_URL = "https://data-api.polymarket.com/v2/positions"
 
 # Module-level defaults (can be overridden per call)
 _TOP_N_TRADERS = 25
 _MIN_POSITION_VALUE = 200.0  # USD current market value
 _MIN_TRADER_AGREEMENT = 2    # at least N distinct top-traders on the same market
 _MAX_WORKERS = 5             # concurrent position fetches (stay below rate limit)
+_POSITION_PAGE_SIZE = 250
+_MAX_POSITION_PAGES = 8
 
 
 # ── Data structures ───────────────────────────────────────────────────────────
@@ -44,6 +48,8 @@ class TraderPosition:
     outcome: str          # "Yes" or "No" (raw string from API)
     avg_price: float      # 0.0–1.0 entry price
     current_value: float  # USD value at current price
+    condition_id: str = ""
+    outcome_id: str = ""
 
 
 @dataclass
@@ -87,6 +93,20 @@ class SmartMoneySignal:
 
 # ── Network helpers (isolated for easy mocking in tests) ─────────────────────
 
+def _validated_page(data, name, *, limit=50, first=True):
+    if not isinstance(data,dict) or not isinstance(data.get('data'),list):
+        raise RuntimeError('Invalid v2 '+name+' envelope')
+    pagination=data.get('pagination')
+    if (not isinstance(pagination,dict)
+            or type(pagination.get('limit')) is not int or not 0<pagination['limit']<=limit
+            or type(pagination.get('offset')) is not int or pagination['offset']<0
+            or (first and pagination['offset']!=0)
+            or type(pagination.get('has_more')) is not bool
+            or len(data['data'])>pagination['limit']):
+        raise RuntimeError('Invalid v2 '+name+' pagination')
+    return pagination
+
+
 def _fetch_leaderboard(
     window: str = "week",
     limit: int = 50,
@@ -95,34 +115,76 @@ def _fetch_leaderboard(
     """
     Fetch top-trader proxy wallet addresses from the Polymarket leaderboard.
 
-    Returns a list of address strings.  On any network or parse error, returns
-    an empty list so callers can degrade gracefully.
+    One first page, capped at 50. Unavailable/schema failures raise; a
+    successfully decoded empty page alone means an empty sample.
     """
     try:
         with httpx.Client(timeout=timeout) as client:
             resp = client.get(
                 _LEADERBOARD_URL,
                 params={
-                    "timePeriod": window.upper(),  # API accepts "WEEK", "ALL" etc.
-                    "orderBy": "PNL",
-                    "limit": limit,
-                    "category": "OVERALL",
+                    "time_period": window.lower(),
+                    "sort_by": "PNL",
+                    "limit": max(0,min(limit,50)),
+                    "category": "overall",
                 },
             )
             resp.raise_for_status()
             data = resp.json()
-    except Exception:
-        return []
+    except Exception as exc:
+        raise RuntimeError('Smart-money leaderboard unavailable') from exc
 
-    if not isinstance(data, list):
-        return []
+    _validated_page(data,'leaderboard')
 
     addresses: list[str] = []
-    for item in data:
-        addr = item.get("proxyWallet") or item.get("address") or ""
-        if addr:
-            addresses.append(str(addr))
+    for item in data['data'][:max(0,min(limit,50))]:
+        addr=item.get('user_id') if isinstance(item,dict) else None
+        if not isinstance(addr,str) or not addr.strip():
+            raise RuntimeError('Invalid v2 wallet identity')
+        addr=addr.strip().lower()
+        if addr not in addresses:addresses.append(addr)
     return addresses
+
+
+def _fetch_position_rows(address: str, min_value: float, timeout: float) -> list[dict]:
+    # CASH uses the same mark-to-market threshold as the local filter. Below
+    # the provider's token dust floor, preserve the original token query.
+    use_value_filter = min_value >= .1
+    params = dict(
+        user=address, limit=_POSITION_PAGE_SIZE, status='OPEN',
+        filter_type='CASH' if use_value_filter else 'TOKENS',
+        filter_amount=min_value if use_value_filter else .01,
+        sort_by='CURRENT_VALUE', sort_direction='DESC',
+    )
+    deadline = monotonic() + 2 * timeout
+    cursors: set[str] = set()
+    rows: list[dict] = []
+    with httpx.Client(timeout=timeout) as client:
+        for page_number in range(_MAX_POSITION_PAGES):
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise RuntimeError('Smart-money wallet coverage incomplete at time limit')
+            try:
+                response = client.get(_POSITIONS_URL, params=params, timeout=min(timeout, remaining))
+                response.raise_for_status()
+                payload = response.json()
+            except (httpx.HTTPError, ValueError) as exc:
+                raise RuntimeError('Smart-money wallet positions unavailable') from exc
+
+            page = _validated_page(payload, 'positions', limit=_POSITION_PAGE_SIZE, first=page_number==0)
+            rows.extend(payload['data'])
+            cursor = page.get('next_cursor')
+            if not page['has_more']:
+                if cursor is not None:
+                    raise RuntimeError('Invalid v2 positions terminal cursor')
+                return rows
+            if not isinstance(cursor, str) or not cursor.strip():
+                raise RuntimeError('Smart-money wallet coverage incomplete: missing cursor')
+            if cursor in cursors:
+                raise RuntimeError('Smart-money wallet coverage incomplete: repeated cursor')
+            cursors.add(cursor)
+            params = dict(params, cursor=cursor)
+    raise RuntimeError('Smart-money wallet coverage incomplete at page limit')
 
 
 def _fetch_trader_positions(
@@ -134,40 +196,48 @@ def _fetch_trader_positions(
     Fetch open positions for a single trader.
 
     Filters out positions whose current USD value is below *min_value*.
-    Returns an empty list on any error.
+    Unsupported/unidentified outcome rows are excluded. HTTP/schema failures
+    raise before an exporter can publish a false zero-wallet success.
     """
-    try:
-        with httpx.Client(timeout=timeout) as client:
-            resp = client.get(
-                _POSITIONS_URL,
-                params={"user": address, "sizeThreshold": 0.01},
-            )
-            resp.raise_for_status()
-            data = resp.json()
-    except Exception:
-        return []
-
-    if not isinstance(data, list):
-        return []
+    if not math.isfinite(min_value) or min_value < 0 or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError('Position filter and timeout must be finite with a positive timeout')
+    rows = _fetch_position_rows(address, min_value, timeout)
 
     out: list[TraderPosition] = []
-    for item in data:
-        slug = item.get("slug") or item.get("marketSlug") or ""
-        question = item.get("title") or item.get("question") or ""
-        outcome = str(item.get("outcome") or "Yes")
+    seen_tokens: set[str] = set()
+    for item in rows:
+        if not isinstance(item,dict):continue
+        slug=item.get('slug');question=item.get('title','');outcome=item.get('outcome')
+        condition=item.get('condition_id');token=item.get('token_id');index=item.get('outcome_index')
+        opposite=item.get('opposite_outcome');other_token=item.get('opposite_token_id')
+        if any(not isinstance(v,str) or not v.strip() for v in (slug,condition,token,outcome,opposite,other_token)):
+            continue
+        slug,condition,token,outcome,opposite,other_token=(v.strip() for v in (slug,condition,token,outcome,opposite,other_token))
+        if ({outcome.upper(),opposite.upper()}!={'YES','NO'} or token==other_token
+                or item.get('status')!='OPEN' or str(item.get('proxy_wallet','')).lower()!=address.lower()
+                or type(index) is not int or index not in (0,1)):continue
         try:
-            avg_price = float(item.get("avgPrice") or 0.0)
-            current_value = float(item.get("currentValue") or 0.0)
+            numbers=[item.get(k) for k in ('avg_price','current_value','current_price','current_size')]
+            if any(v is None or isinstance(v,bool) for v in numbers):continue
+            avg_price,current_value,price,size=map(float,numbers)
         except (TypeError, ValueError):
             continue
-        if not slug or current_value < min_value:
+        if (not isinstance(slug,str) or not slug or current_value<min_value or size<=0
+                or not all(math.isfinite(v) for v in (avg_price,current_value,price,size))
+                or not 0<=avg_price<=1 or not 0<=price<=1
+                or not math.isclose(current_value,price*size,rel_tol=1e-4,abs_tol=.02)):
             continue
+        if token in seen_tokens:
+            raise RuntimeError('Smart-money wallet coverage inconsistent: duplicate position')
+        seen_tokens.add(token)
         out.append(TraderPosition(
             market_slug=slug,
             question=question,
-            outcome=outcome,
+            outcome=outcome.capitalize(),
             avg_price=avg_price,
             current_value=current_value,
+            condition_id=condition,
+            outcome_id=token,
         ))
     return out
 
@@ -200,6 +270,10 @@ def aggregate_signals(
 
     for idx, positions in enumerate(positions_by_trader):
         for pos in positions:
+            if not isinstance(pos.outcome,str) or pos.outcome.upper() not in {'YES','NO'}:
+                continue
+            if not math.isfinite(pos.current_value) or pos.current_value<=0:
+                continue
             slug = pos.market_slug
             questions[slug] = pos.question
             trader_sets[slug].add(idx)
@@ -247,7 +321,7 @@ def build_smart_money_signals(
     2. For each address, fetch open positions (filtered by *min_position_value*).
     3. Aggregate into per-market signals requiring at least *min_traders*.
 
-    Returns an empty list on network failure (caller should degrade gracefully).
+    A network failure aborts this sample; callers must report unavailable data.
     """
     addresses = _fetch_leaderboard(window=leaderboard_window, limit=top_n_traders * 2)
     addresses = addresses[:top_n_traders]
